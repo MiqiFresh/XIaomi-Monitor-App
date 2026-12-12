@@ -131,6 +131,7 @@ class State:
     def read_all(self, i):
         m = self.mon(i)
         with DDC_LOCK:
+            m.plan([c for c in self.codes(i) if c not in mc.ACTIONS])
             for c in self.codes(i):
                 if c in mc.ACTIONS:
                     continue

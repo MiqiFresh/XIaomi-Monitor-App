@@ -212,6 +212,10 @@ class BaseMonitor:
         model = self._caps.model if self._caps and self._caps.model else self.description
         return f"{model}  [{self.display}{', primary' if self.primary else ''}]"
 
+    def plan(self, codes):
+        """Codes about to be read in this order. Lets a slow backend (ddcutil) read them in
+        batches; does nothing on Windows or in the demo."""
+
     def close(self):
         pass
 
@@ -260,6 +264,7 @@ class FakeMonitor(BaseMonitor):
 
 def scan(monitor, progress=None):
     found, missed = {}, []
+    monitor.plan([c for c in range(256) if c not in HIDDEN])
     for code in range(256):
         if progress:
             progress(code)
@@ -270,6 +275,7 @@ def scan(monitor, progress=None):
         except DDCError:
             missed.append(code)
     # DDC/CI replies get lost now and then: give every silent code one more try
+    monitor.plan(missed)
     for code in missed:
         if progress:
             progress(code)

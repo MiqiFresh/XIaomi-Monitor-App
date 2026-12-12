@@ -68,9 +68,30 @@ def connector_for_bus(bus):
 class Monitor(BaseMonitor):
     """One physical monitor reachable over DDC/CI. handle = i2c bus number."""
 
+    BATCH = 32   # codes per ddcutil call (it refuses much more than 40)
+
     def __init__(self, bus, description, display, primary, edid=None):
         super().__init__(bus, description, display, primary)
         self.edid = edid or (None, None, None)   # (mfg, model, serial)
+        self._plan, self._pre = [], {}
+
+    def plan(self, codes):
+        """Read the listed codes in batches as get() reaches them: one ddcutil call per code
+        costs ~0.34 s, in a batch ~0.12 s. A batch counts as the first try for each code."""
+        with self.lock:
+            self._plan, self._pre = list(codes), {}
+
+    def _batch(self, code):
+        i = self._plan.index(code)
+        chunk = [c for c in self._plan[i:i + self.BATCH] if c not in self._pre]
+        _, out = self._ddc("getvcp", *(f"0x{c:02X}" for c in chunk), "--verbose")
+        got = {}
+        for part in re.split(r"(?=Getting data for )", out):
+            m = re.search(r"VCP code 0x([0-9a-f]{2})", part, re.I)
+            if m:
+                got[int(m.group(1), 16)] = parse_getvcp(part)
+        for c in chunk:
+            self._pre[c] = got.get(c)
 
     def _ddc(self, *args):
         return _run([DDCUTIL, "--bus", str(self.handle), *args])
@@ -86,6 +107,21 @@ class Monitor(BaseMonitor):
         return None
 
     def get(self, code, retries=3):
+        with self.lock:
+            planned = code in self._plan
+            if planned:
+                if code not in self._pre:
+                    self._batch(code)
+                self._plan.remove(code)
+                res = self._pre.pop(code, None)
+        if planned:
+            if res is not None:
+                return res
+            retries -= 1   # the batch was this code's first try
+            if retries <= 0:
+                raise DDCError(f"no reply for 0x{code:02X}")
+            time.sleep(0.05)
+
         def once():
             rc, out = self._ddc("getvcp", f"0x{code:02X}", "--verbose")
             return parse_getvcp(out) if rc == 0 else None
@@ -99,6 +135,8 @@ class Monitor(BaseMonitor):
         def once():
             rc, _ = self._ddc("setvcp", f"0x{code:02X}", str(int(value)), "--noverify")
             return True if rc == 0 else None
+        with self.lock:
+            self._plan, self._pre = [], {}   # values read ahead may be stale now
         if not self._call(once):
             raise DDCError(f"monitor rejected 0x{code:02X} = {value}")
         time.sleep(0.05)   # MCCS: give the monitor 50 ms after a write
@@ -243,10 +281,14 @@ class GnomeDisplay:
         return out
 
     def _apply(self, display, mode_id=None, color_mode=None):
-        """Re-apply the current layout with one monitor's mode / colour mode changed. Persistent
-        (method 2, saved to monitors.xml), like Windows' CDS_UPDATEREGISTRY."""
+        """Re-apply the current layout with one monitor's mode / colour mode changed.
+
+        Method 1 (temporary): applied at once, no dialog, kept until you log out or the
+        monitor is reconnected. Method 2 (persistent) would make GNOME Shell show its own
+        "Keep these display settings?" dialog and roll the change back after 20 s unless
+        someone clicks Keep (tested), which Windows' API never does."""
         serial, monitors, logical, _ = self.state()
-        args = [str(serial), "2", str(len(logical))]
+        args = [str(serial), "1", str(len(logical))]
         sig = "uua(iiduba(ssa{sv}))a{sv}"
         for x, y, scale, transform, primary, mons, _p in logical:
             args += [str(x), str(y), repr(float(scale)), str(transform),
@@ -269,6 +311,9 @@ class GnomeDisplay:
         rc, out = _run(["busctl", "--user", "call", *self.DEST, "ApplyMonitorsConfig", sig, *args], 15)
         if rc != 0:
             raise RuntimeError("GNOME refused the change: " + out.strip()[:200])
+        # the monitor re-syncs after a mode change: on the G34WQi DDC/CI drops out twice,
+        # until ~3.7 s after the switch (measured). Wait so profile writes that follow land.
+        time.sleep(4.0)
 
     def set_hz(self, display, hz):
         _, monitors, _, _ = self.state()
