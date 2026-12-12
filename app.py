@@ -2,27 +2,29 @@
 Monitor Control - app window.
 
 Runs a small local server (only reachable from this PC) and opens the
-interface in a Microsoft Edge app window. Uses monitor_control.py for the
-DDC/CI talking, plus Windows' own display APIs for HDR and refresh rate.
+interface in an app window (Microsoft Edge on Windows, Chromium / Chrome /
+Edge on Linux). Uses monitor_control.py for the DDC/CI talking, and the OS
+backend (backend_windows.py / backend_linux.py) for HDR, refresh rate, the
+window and shortcuts.
 
-    pythonw app.py          normal start (the .bat does this)
+    pythonw app.py          normal start (the .bat does this; python3 app.py on Linux)
     python app.py --demo    fake monitor, for trying the interface
+    python app.py --no-window          server only
+    python app.py --install / --uninstall   Desktop + Start-menu / app-menu shortcuts
 """
 
 import json
 import os
-import shutil
-import socket
-import subprocess
 import sys
 import threading
 import time
-import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import monitor_control as mc  # noqa: E402
+
+backend = mc.backend
 
 PORT = 47821
 NAMES_FILE = os.path.join(HERE, "setting_names.json")
@@ -79,173 +81,6 @@ def save_json(path, data):
         json.dump(data, fh, indent=2)
 
 
-# --------------------------------------------------------------------------
-# Windows display APIs: HDR (advanced colour), refresh rate, friendly name
-# --------------------------------------------------------------------------
-
-class WinDisplay:
-    """HDR on/off and refresh-rate switching through Windows."""
-
-    def __init__(self):
-        import ctypes
-        from ctypes import wintypes as w
-        self.c, self.w = ctypes, w
-        u32 = ctypes.WinDLL("user32")
-
-        class LUID(ctypes.Structure):
-            _fields_ = [("LowPart", w.DWORD), ("HighPart", w.LONG)]
-
-        class Header(ctypes.Structure):
-            _fields_ = [("type", ctypes.c_uint32), ("size", ctypes.c_uint32),
-                        ("adapterId", LUID), ("id", ctypes.c_uint32)]
-
-        class Path(ctypes.Structure):
-            _fields_ = [("srcAdapter", LUID), ("srcId", ctypes.c_uint32),
-                        ("srcModeIdx", ctypes.c_uint32), ("srcFlags", ctypes.c_uint32),
-                        ("tgtAdapter", LUID), ("tgtId", ctypes.c_uint32),
-                        ("tgtModeIdx", ctypes.c_uint32), ("outputTech", ctypes.c_uint32),
-                        ("rotation", ctypes.c_uint32), ("scaling", ctypes.c_uint32),
-                        ("refreshNum", ctypes.c_uint32), ("refreshDen", ctypes.c_uint32),
-                        ("scanline", ctypes.c_uint32), ("available", w.BOOL),
-                        ("tgtFlags", ctypes.c_uint32), ("flags", ctypes.c_uint32)]
-
-        class SourceName(ctypes.Structure):
-            _fields_ = [("header", Header), ("gdiName", w.WCHAR * 32)]
-
-        class TargetName(ctypes.Structure):
-            _fields_ = [("header", Header), ("flags", ctypes.c_uint32),
-                        ("outputTech", ctypes.c_uint32), ("mfg", ctypes.c_uint16),
-                        ("product", ctypes.c_uint16), ("connector", ctypes.c_uint32),
-                        ("friendly", w.WCHAR * 64), ("path", w.WCHAR * 128)]
-
-        class ColorInfo(ctypes.Structure):
-            _fields_ = [("header", Header), ("value", ctypes.c_uint32),
-                        ("encoding", ctypes.c_uint32), ("bpc", ctypes.c_uint32)]
-
-        class ColorInfo2(ctypes.Structure):   # Windows 11 24H2+: tells HDR apart from auto colour mgmt
-            _fields_ = [("header", Header), ("value", ctypes.c_uint32),
-                        ("encoding", ctypes.c_uint32), ("bpc", ctypes.c_uint32),
-                        ("mode", ctypes.c_uint32)]
-
-        class ColorSet(ctypes.Structure):
-            _fields_ = [("header", Header), ("value", ctypes.c_uint32)]
-        self.ColorInfo2 = ColorInfo2
-
-        class DEVMODEW(ctypes.Structure):
-            _fields_ = [("dmDeviceName", w.WCHAR * 32), ("dmSpecVersion", w.WORD),
-                        ("dmDriverVersion", w.WORD), ("dmSize", w.WORD),
-                        ("dmDriverExtra", w.WORD), ("dmFields", w.DWORD),
-                        ("dmPositionX", w.LONG), ("dmPositionY", w.LONG),
-                        ("dmDisplayOrientation", w.DWORD), ("dmDisplayFixedOutput", w.DWORD),
-                        ("dmColor", ctypes.c_short), ("dmDuplex", ctypes.c_short),
-                        ("dmYResolution", ctypes.c_short), ("dmTTOption", ctypes.c_short),
-                        ("dmCollate", ctypes.c_short), ("dmFormName", w.WCHAR * 32),
-                        ("dmLogPixels", w.WORD), ("dmBitsPerPel", w.DWORD),
-                        ("dmPelsWidth", w.DWORD), ("dmPelsHeight", w.DWORD),
-                        ("dmDisplayFlags", w.DWORD), ("dmDisplayFrequency", w.DWORD),
-                        ("rest", w.DWORD * 8)]
-
-        self.Header, self.Path, self.SourceName = Header, Path, SourceName
-        self.TargetName, self.ColorInfo, self.ColorSet, self.DEVMODEW = \
-            TargetName, ColorInfo, ColorSet, DEVMODEW
-        self.u32 = u32
-        u32.GetDisplayConfigBufferSizes.argtypes = [ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32),
-                                                    ctypes.POINTER(ctypes.c_uint32)]
-        u32.QueryDisplayConfig.argtypes = [ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32),
-                                           ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32),
-                                           ctypes.c_void_p, ctypes.c_void_p]
-        u32.DisplayConfigGetDeviceInfo.argtypes = [ctypes.c_void_p]
-        u32.DisplayConfigSetDeviceInfo.argtypes = [ctypes.c_void_p]
-        u32.EnumDisplaySettingsW.argtypes = [w.LPCWSTR, w.DWORD, ctypes.POINTER(DEVMODEW)]
-        u32.ChangeDisplaySettingsExW.argtypes = [w.LPCWSTR, ctypes.POINTER(DEVMODEW), w.HWND,
-                                                 w.DWORD, ctypes.c_void_p]
-        u32.ChangeDisplaySettingsExW.restype = w.LONG
-
-    def _paths(self):
-        c = self.c
-        n_p, n_m = c.c_uint32(), c.c_uint32()
-        if self.u32.GetDisplayConfigBufferSizes(2, c.byref(n_p), c.byref(n_m)):
-            return []
-        paths = (self.Path * n_p.value)()
-        modes = (c.c_byte * (64 * max(n_m.value, 1)))()
-        if self.u32.QueryDisplayConfig(2, c.byref(n_p), paths, c.byref(n_m), modes, None):
-            return []
-        return list(paths[:n_p.value])
-
-    def _header(self, struct, typ, adapter, ident):
-        s = struct()
-        s.header.type, s.header.size = typ, self.c.sizeof(struct)
-        s.header.adapterId, s.header.id = adapter, ident
-        return s
-
-    def _find(self, display):
-        """Path whose GDI source name is \\\\.\\DISPLAYn."""
-        for p in self._paths():
-            src = self._header(self.SourceName, 1, p.srcAdapter, p.srcId)
-            if self.u32.DisplayConfigGetDeviceInfo(self.c.byref(src)) == 0 and \
-                    src.gdiName.upper() == "\\\\.\\" + display.upper():
-                return p
-        return None
-
-    def info(self, display):
-        out = {"friendly": None, "hdrSupported": False, "hdrOn": False, "bpc": None,
-               "hz": None, "rates": [], "width": None, "height": None}
-        p = self._find(display)
-        if p is not None:
-            tn = self._header(self.TargetName, 2, p.tgtAdapter, p.tgtId)
-            if self.u32.DisplayConfigGetDeviceInfo(self.c.byref(tn)) == 0:
-                out["friendly"] = tn.friendly or None
-            ci2 = self._header(self.ColorInfo2, 15, p.tgtAdapter, p.tgtId)
-            ci = self._header(self.ColorInfo, 9, p.tgtAdapter, p.tgtId)
-            if self.u32.DisplayConfigGetDeviceInfo(self.c.byref(ci2)) == 0:
-                out["hdrSupported"] = bool(ci2.value & 0x10)   # highDynamicRangeSupported
-                out["hdrOn"] = bool(ci2.value & 0x20)          # highDynamicRangeUserEnabled
-                out["bpc"] = ci2.bpc
-            elif self.u32.DisplayConfigGetDeviceInfo(self.c.byref(ci)) == 0:   # older Windows
-                out["hdrSupported"] = bool(ci.value & 1)
-                out["hdrOn"] = bool(ci.value & 2)
-                out["bpc"] = ci.bpc
-        dev = "\\\\.\\" + display
-        cur = self.DEVMODEW()
-        cur.dmSize = self.c.sizeof(self.DEVMODEW)
-        if self.u32.EnumDisplaySettingsW(dev, 0xFFFFFFFF, self.c.byref(cur)):   # ENUM_CURRENT_SETTINGS
-            out.update(hz=cur.dmDisplayFrequency, width=cur.dmPelsWidth, height=cur.dmPelsHeight)
-            rates, i = set(), 0
-            dm = self.DEVMODEW()
-            dm.dmSize = self.c.sizeof(self.DEVMODEW)
-            while self.u32.EnumDisplaySettingsW(dev, i, self.c.byref(dm)):
-                if dm.dmPelsWidth == cur.dmPelsWidth and dm.dmPelsHeight == cur.dmPelsHeight \
-                        and dm.dmDisplayFrequency > 1:
-                    rates.add(dm.dmDisplayFrequency)
-                i += 1
-            out["rates"] = sorted(rates)
-        return out
-
-    def set_hdr(self, display, on):
-        p = self._find(display)
-        if p is None:
-            raise RuntimeError("display not found")
-        # SET_HDR_STATE (16) on Windows 11 24H2+, else SET_ADVANCED_COLOR_STATE (10)
-        for typ in (16, 10):
-            cs = self._header(self.ColorSet, typ, p.tgtAdapter, p.tgtId)
-            cs.value = 1 if on else 0
-            if self.u32.DisplayConfigSetDeviceInfo(self.c.byref(cs)) == 0:
-                return
-        raise RuntimeError("Windows refused to change HDR")
-
-    def set_hz(self, display, hz):
-        dev = "\\\\.\\" + display
-        dm = self.DEVMODEW()
-        dm.dmSize = self.c.sizeof(self.DEVMODEW)
-        if not self.u32.EnumDisplaySettingsW(dev, 0xFFFFFFFF, self.c.byref(dm)):
-            raise RuntimeError("couldn't read display mode")
-        dm.dmDisplayFrequency = int(hz)
-        dm.dmFields = 0x400000   # DM_DISPLAYFREQUENCY
-        r = self.u32.ChangeDisplaySettingsExW(dev, self.c.byref(dm), None, 1, None)
-        if r != 0:
-            raise RuntimeError(f"Windows refused {hz} Hz (code {r})")
-
-
 class FakeDisplay:
     def __init__(self):
         self.hdr, self.hz = False, 180
@@ -269,7 +104,7 @@ class FakeDisplay:
 class State:
     def __init__(self):
         self.monitors = [mc.FakeMonitor()] if DEMO else mc.list_monitors()
-        self.display = FakeDisplay() if DEMO else WinDisplay()
+        self.display = FakeDisplay() if DEMO else backend.Display()
         self.values = {}   # (monitor idx, code) -> [cur, max]
         saved = load_json(SCAN_FILE, {})   # codes found by earlier scans, per display
         self.extra = {k: set(saved.get(m.display, [])) for k, m in enumerate(self.monitors)}
@@ -351,7 +186,7 @@ class State:
         disp = {}
         try:
             disp = self.display.info(m.display)
-        except Exception as e:   # Windows API trouble shouldn't kill the app
+        except Exception as e:   # display API trouble shouldn't kill the app
             disp = {"error": str(e)}
         return {
             "monitors": [{"index": k,
@@ -363,6 +198,7 @@ class State:
             "profiles": sorted(load_json(PROFILES_FILE, {}).keys()),
             "scan": self.scan_progress, "demo": DEMO,
             "joystickOnly": JOYSTICK_ONLY if self.is_g34(i) else [],
+            "text": backend.ui_text(),   # OS wording for the page ({} on Windows)
         }
 
     def display_name(self, k):
@@ -536,91 +372,32 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(404, {"error": "unknown route"})
 
 
-def open_window(url):
-    cands = [shutil.which("msedge"),
-             os.path.expandvars(r"%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe"),
-             os.path.expandvars(r"%ProgramFiles%\Microsoft\Edge\Application\msedge.exe"),
-             os.path.expandvars(r"%ProgramFiles%\Google\Chrome\Application\chrome.exe"),
-             os.path.expandvars(r"%LocalAppData%\Google\Chrome\Application\chrome.exe")]
-    profile = os.path.join(os.environ.get("LOCALAPPDATA", HERE), "MonitorControl", "window")
-    for exe in cands:
-        if exe and os.path.isfile(exe):
-            # the page pings every 3 s to keep the server alive: stop Edge throttling
-            # timers when the window is minimised or hidden
-            subprocess.Popen([exe, f"--app={url}", "--window-size=1180,800",
-                              f"--user-data-dir={profile}", "--no-first-run",
-                              "--no-default-browser-check",
-                              "--disable-background-timer-throttling",
-                              "--disable-renderer-backgrounding",
-                              "--disable-backgrounding-occluded-windows"])
-            return
-    webbrowser.open(url)
-
-
-def shortcut_paths():
-    desktop = os.path.join(os.environ["USERPROFILE"], "Desktop")
-    try:   # the real Desktop folder (may be redirected, e.g. to OneDrive)
-        import ctypes
-        buf = ctypes.create_unicode_buffer(260)
-        if ctypes.windll.shell32.SHGetFolderPathW(None, 0x10, None, 0, buf) == 0:
-            desktop = buf.value
-    except Exception:
-        pass
-    start = os.path.join(os.environ["APPDATA"], r"Microsoft\Windows\Start Menu\Programs")
-    return [os.path.join(desktop, "Monitor Control.lnk"), os.path.join(start, "Monitor Control.lnk")]
-
-
-def install_shortcuts(remove=False):
-    """Desktop + Start menu shortcuts with the app icon (no console window)."""
-    links = shortcut_paths()
-    if remove:
-        for p in links:
-            if os.path.exists(p):
-                os.remove(p)
-                print("removed", p)
-        return
-    exe = sys.executable
-    w = os.path.join(os.path.dirname(exe), "pythonw.exe")
-    if os.path.isfile(w):
-        exe = w
-    ps = ["$s = New-Object -ComObject WScript.Shell"]
-    for p in links:
-        ps += [f"$l = $s.CreateShortcut('{p}')", f"$l.TargetPath = '{exe}'",
-               f"$l.Arguments = '\"{os.path.join(HERE, 'app.py')}\"'",
-               f"$l.WorkingDirectory = '{HERE}'", f"$l.IconLocation = '{os.path.join(HERE, 'app.ico')},0'",
-               "$l.Description = 'Control your monitor: brightness, colour, HDR, refresh rate'",
-               "$l.Save()"]
-    subprocess.run(["powershell", "-NoProfile", "-Command", "; ".join(ps)], check=True)
-    for p in links:
-        print(("created " if os.path.exists(p) else "FAILED  ") + p)
-
 
 def main():
     global STATE
     if "--install" in sys.argv or "--uninstall" in sys.argv:
-        return install_shortcuts(remove="--uninstall" in sys.argv)
+        return backend.install_shortcuts(remove="--uninstall" in sys.argv)
     url = f"http://127.0.0.1:{PORT}/"
     try:
         srv = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
     except OSError:
         # already running: just bring up another window
         if "--no-window" not in sys.argv:
-            open_window(url)
+            backend.open_window(url)
         return
     STATE = State()
     if not STATE.monitors:
         STATE = None
         srv.server_close()
         msg = ("No DDC/CI monitor found. Turn on DDC/CI in the monitor's menu "
-               "and connect it straight to the PC.")
+               "and connect it straight to the PC.") + backend.no_monitor_hint()
+        backend.show_warning(msg)   # message box on Windows, zenity on Linux
         if mc.IS_WIN:
-            import ctypes
-            ctypes.windll.user32.MessageBoxW(None, msg, "Monitor Control", 0x30)
-        print(msg)
+            print(msg)              # (the Linux dialog prints it already)
         return
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     if "--no-window" not in sys.argv:
-        open_window(url)
+        backend.open_window(url)
     # quit when the window has been closed for a while (75 s: longer than the once-a-minute
     # timer rate browsers fall back to for hidden pages, in case throttling still kicks in)
     while time.time() - LAST_PING[0] < 75:
@@ -638,9 +415,5 @@ if __name__ == "__main__":
         err = traceback.format_exc()
         with open(os.path.join(HERE, "error_log.txt"), "w") as fh:
             fh.write(err)
-        if mc.IS_WIN:
-            import ctypes
-            ctypes.windll.user32.MessageBoxW(None, "Monitor Control hit an error. Details are in "
-                                             "error_log.txt in the app folder.\n\n" + err[-600:],
-                                             "Monitor Control", 0x10)
+        backend.show_error(err)
         raise

@@ -181,6 +181,14 @@ function joystickCard(){
     <div class="muted" style="font-size:13px;margin-bottom:10px">Xiaomi doesn't expose these over DDC/CI, so no PC app can change them. Tested on this monitor.</div>
     <div class="seg">${S.joystickOnly.map(n=>`<span class="badge">${esc(n)}</span>`).join('')}</div></div>`;
 }
+// OS wording: the server sends replacements on Linux; on Windows it sends none and these are used
+const TEXT_WIN = {
+  hdrVia:'Switched through Windows', hdrNo:'Windows says this display/cable can\'t do HDR',
+  dispErr:'Couldn\'t read Windows display info.',
+  gamingLead:'HDR and refresh rate are set through Windows; the rest comes from the monitor.',
+  freesync:'FreeSync itself is switched on in the monitor menu, then in NVIDIA Control Panel (G-SYNC Compatible) or AMD Software.',
+};
+const T = k => (S && S.text && S.text[k]) || TEXT_WIN[k];
 const CATS_FOR_NAMING = ['Gaming','Picture','Colour','Input & Audio','System'];
 
 let S = null, mon = 0, page = 'home', lab = {};
@@ -318,8 +326,8 @@ function homePage(){
   </div>`;
 }
 function hdrRow(d){
-  if(d.error) return `<div class="empty">Couldn't read Windows display info.</div>`;
-  return `<div class="row"><div class="lbl"><b>High dynamic range</b><small>${d.hdrSupported?'Switched through Windows':'Windows says this display/cable can\'t do HDR'}</small></div>
+  if(d.error) return `<div class="empty">${esc(T('dispErr'))}</div>`;
+  return `<div class="row"><div class="lbl"><b>High dynamic range</b><small>${esc(d.hdrSupported?T('hdrVia'):(d.hdrReason||T('hdrNo')))}</small></div>
     <div class="ctl" style="justify-content:flex-end"><button class="sw ${d.hdrOn?'on':''}" id="hdrSw" ${d.hdrSupported?'':'disabled'}></button></div></div>`;
 }
 function hzRow(d){
@@ -328,10 +336,10 @@ function hzRow(d){
 }
 function gamingPage(){
   const d=S.display||{}, fs=pageFeatures('Gaming');
-  return `<p class="lead">HDR and refresh rate are set through Windows; the rest comes from the monitor.</p>
+  return `<p class="lead">${esc(T('gamingLead'))}</p>
   <div class="grid">
     <div class="card"><h2>HDR</h2>${hdrRow(d)}</div>
-    <div class="card"><h2>Refresh rate</h2>${hzRow(d)}<div class="note">FreeSync itself is switched on in the monitor menu, then in NVIDIA Control Panel (G-SYNC Compatible) or AMD Software.</div></div>
+    <div class="card"><h2>Refresh rate</h2>${hzRow(d)}<div class="note">${T('freesync')}</div></div>
     ${fs.length||!S.joystickOnly.length?`<div class="card span2"><h2>From the monitor</h2>${fs.map(row).join('')||`<div class="empty">Overdrive, black equaliser, low blue light and similar aren't in this monitor's official list. Test the unknown settings in the <a href="#" data-goto="lab" style="color:var(--accent2)">Setting Lab</a>; anything you name as “Gaming” shows up here.</div>`}</div>`:''}
     ${joystickCard()}
   </div>`;
