@@ -1,0 +1,9 @@
+# personal data created by the app
+profiles.json
+scan_results.json
+setting_names.json
+error_log.txt
+
+# Python
+__pycache__/
+*.pyc
